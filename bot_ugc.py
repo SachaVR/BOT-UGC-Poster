@@ -8,7 +8,8 @@ from bs4 import BeautifulSoup
 import pytz
 
 # Forcer l'affichage immédiat des logs dans systemd/journalctl
-sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
 
 URL_CATALOGUE = "https://fidelite.ugc.fr/catalogue-cadeaux.html"
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
@@ -39,15 +40,15 @@ def send_discord_alert(message, is_error=False):
     except Exception as e:
         print(f"Erreur d'envoi Discord : {e}", flush=True)
 
-def send_discord_embed(title, release_date, image_url, points):
+def send_discord_embed(title, release_date, image_url, points, director=None, synopsis=None, product_url=None, film_url=None):
     if not DISCORD_WEBHOOK_URL:
         return
 
     embed = {
         "title": f"🚨 ALERTE POSTER : {title}",
-        "url": URL_CATALOGUE,
+        "url": product_url or URL_CATALOGUE,
         "color": 15158332,
-        "description": "Un poster de film vient de repasser en stock sur le catalogue de fidélité !",
+        "description": f"📖 **Résumé**\n{synopsis}" if synopsis else "Un poster de film vient de repasser en stock sur le catalogue de fidélité !",
         "fields": [
             {
                 "name": "📅 Date de sortie / Statut",
@@ -65,22 +66,30 @@ def send_discord_embed(title, release_date, image_url, points):
         }
     }
 
+    if director:
+        embed["fields"].insert(0, {
+            "name": "🎬 Réalisateur",
+            "value": director,
+            "inline": False
+        })
+
     if image_url:
         embed["image"] = {"url": image_url}
 
-    components = [
-        {
-            "type": 1,
-            "components": [
-                {
-                    "type": 2,
-                    "label": "Voir sur le site UGC",
-                    "style": 5,
-                    "url": URL_CATALOGUE
-                }
-            ]
-        }
-    ]
+    buttons = [{
+        "type": 2,
+        "label": "Voir sur le site UGC",
+        "style": 5,
+        "url": product_url or URL_CATALOGUE
+    }]
+    if film_url:
+        buttons.append({
+            "type": 2,
+            "label": "Fiche du film",
+            "style": 5,
+            "url": film_url
+        })
+    components = [{"type": 1, "components": buttons}]
 
     content = f"<@&{DISCORD_ROLE_ID}> 🎬 NOUVELLE AFFICHE DISPONIBLE !" if DISCORD_ROLE_ID else "🎬 NOUVELLE AFFICHE DISPONIBLE !"
 
@@ -166,6 +175,47 @@ def fetch_catalogue_with_retry(max_retries=3, delay=5):
             
     return None
 
+def parse_film_details(html_content):
+    """Extrait réalisateur, synopsis et lien de la fiche film depuis la page détail d'une affiche."""
+    details = {"director": None, "synopsis": None, "film_url": None}
+    soup = BeautifulSoup(html_content, "html.parser")
+    block = soup.select_one("div.product-description")
+    if not block:
+        return details
+
+    link = block.find("a", href=True)
+    if link and "film.html" in link["href"]:
+        href = link["href"]
+        details["film_url"] = href if href.startswith("http") else f"https://www.ugc.fr/{href.lstrip('/')}"
+
+    lines = [l.strip() for l in block.get_text("\n").splitlines() if l.strip()]
+    for line in lines:
+        if line.lower().startswith(("de :", "de:")):
+            details["director"] = line.split(":", 1)[1].strip().rstrip(".")
+
+    ignored = ("de :", "de:", "avec :", "avec:", "voir la fiche", "affiche au format", "sortie en salle")
+    synopsis_lines = [l for l in lines if not l.lower().startswith(ignored)]
+    if synopsis_lines:
+        synopsis = max(synopsis_lines, key=len)
+        if len(synopsis) > 400:
+            synopsis = synopsis[:397].rsplit(" ", 1)[0] + "..."
+        details["synopsis"] = synopsis
+    return details
+
+def fetch_film_details(product_url):
+    """Télécharge la page détail de l'affiche puis en extrait les infos (jamais bloquant)."""
+    empty = {"director": None, "synopsis": None, "film_url": None}
+    if not product_url:
+        return empty
+    try:
+        response = requests.get(product_url, headers=HEADERS, timeout=10)
+        if response.status_code != 200:
+            return empty
+        return parse_film_details(response.content)
+    except Exception as e:
+        print(f"Détails film indisponibles : {e}", flush=True)
+        return empty
+
 def load_previous_state():
     if os.path.exists(STATE_FILE):
         try:
@@ -222,6 +272,12 @@ def check_posters():
         points_tag = item.find("span", class_="points") or item.find("div", class_="points")
         points = points_tag.text.strip() if points_tag else "250 points"
 
+        link_tag = item.find("a", href=True)
+        product_url = ""
+        if link_tag and "detail-produit-catalogue" in link_tag["href"]:
+            href = link_tag["href"]
+            product_url = href if href.startswith("http") else f"https://fidelite.ugc.fr/{href.lstrip('/')}"
+
         item_text = item.text.lower()
         if "victime de son succès" in item_text or item.find(class_="disabled"):
             status = "ÉPUISÉ"
@@ -248,6 +304,7 @@ def check_posters():
             "release_date": release_date,
             "image_url": image_url,
             "points": points,
+            "product_url": product_url,
             "prev_status": prev_status
         }
 
@@ -257,11 +314,16 @@ def check_posters():
         prev_status = details["prev_status"]
 
         if status == "DISPONIBLE" and prev_status != "DISPONIBLE":
+            film = fetch_film_details(details["product_url"])
             send_discord_embed(
                 title=title,
                 release_date=details["release_date"],
                 image_url=details["image_url"],
-                points=details["points"]
+                points=details["points"],
+                director=film["director"],
+                synopsis=film["synopsis"],
+                product_url=details["product_url"],
+                film_url=film["film_url"]
             )
         elif status == "ÉPUISÉ" and prev_status == "DISPONIBLE":
             send_discord_alert(f"❌ **RUPTURE DE STOCK** : L'affiche **{title}** est de nouveau épuisée.")
