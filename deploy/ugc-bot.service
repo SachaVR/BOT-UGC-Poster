@@ -1,0 +1,16 @@
+[Unit]
+Description=UGC Poster Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/ugc-bot
+EnvironmentFile=/home/ubuntu/ugc-bot/.env
+ExecStart=/home/ubuntu/ugc-bot/venv/bin/python -u bot_ugc.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -5,14 +5,19 @@ import sys
 from datetime import datetime
 import requests
 from bs4 import BeautifulSoup
+import pytz
 
-# Forcer l'affichage immédiat dans la console Railway
+# Forcer l'affichage immédiat des logs dans systemd/journalctl
 sys.stdout.reconfigure(line_buffering=True)
 
 URL_CATALOGUE = "https://fidelite.ugc.fr/catalogue-cadeaux.html"
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
 DISCORD_ROLE_ID = os.getenv("DISCORD_ROLE_ID")
-STATE_FILE = "posters_state.json"
+
+# Chemin absolu du fichier d'état sur le VPS
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(BASE_DIR, "posters_state.json")
+
 CHECK_INTERVAL_SECONDS = 900  # 15 minutes
 
 HEADERS = {
@@ -142,7 +147,7 @@ def send_daily_report():
 
     try:
         requests.post(DISCORD_WEBHOOK_URL, json=payload)
-        print("Rapport journalier envoyé.", flush=True)
+        print("Rapport journalier envoyé avec succès.", flush=True)
     except Exception as e:
         print(f"Erreur rapport journalier : {e}", flush=True)
 
@@ -175,7 +180,10 @@ def save_current_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 def check_posters():
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Vérification du catalogue...", flush=True)
+    paris_tz = pytz.timezone("Europe/Paris")
+    now_str = datetime.now(paris_tz).strftime('%Y-%m-%d %H:%M:%S')
+    print(f"[{now_str}] Vérification du catalogue...", flush=True)
+    
     html_content = fetch_catalogue_with_retry()
     
     if not html_content:
@@ -192,7 +200,6 @@ def check_posters():
     KEYWORDS_POSTERS = ["affiche", "poster"]
     current_state = {}
     posters_details = {}
-    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     previous_state = load_previous_state()
 
@@ -224,13 +231,13 @@ def check_posters():
         prev_entry = previous_state.get(title)
         if isinstance(prev_entry, dict):
             prev_status = prev_entry.get("status")
-            last_updated = prev_entry.get("last_updated", now_iso)
+            last_updated = prev_entry.get("last_updated", now_str)
         else:
             prev_status = prev_entry
-            last_updated = now_iso
+            last_updated = now_str
 
         if status != prev_status:
-            last_updated = now_iso
+            last_updated = now_str
 
         current_state[title] = {
             "status": status,
@@ -262,22 +269,39 @@ def check_posters():
     save_current_state(current_state)
     print("Vérification terminée avec succès.", flush=True)
 
-# Lancement explicite
+REPORT_FILE = os.path.join(BASE_DIR, "daily_report.json")
+
+def maybe_send_daily_report(now_paris):
+    """Envoie le rapport une seule fois par jour, à partir de minuit (heure de Paris)."""
+    if now_paris.hour != 0:
+        return
+    today = now_paris.strftime("%Y-%m-%d")
+    try:
+        with open(REPORT_FILE, "r", encoding="utf-8") as f:
+            if json.load(f).get("last_report_date") == today:
+                return
+    except Exception:
+        pass
+    send_daily_report()
+    with open(REPORT_FILE, "w", encoding="utf-8") as f:
+        json.dump({"last_report_date": today}, f)
+
+def run_once():
+    """Une seule passe (utilisé par GitHub Actions déclenché par un cron externe)."""
+    paris_tz = pytz.timezone("Europe/Paris")
+    try:
+        check_posters()
+    except Exception as e:
+        print(f"Erreur inattendue : {e}", flush=True)
+    maybe_send_daily_report(datetime.now(paris_tz))
+
 if __name__ == "__main__":
-    print("🚀 DÉMARRAGE DU BOT UGC POSTER...", flush=True)
-    last_daily_report_day = None
+    if "--once" in sys.argv:
+        run_once()
+        sys.exit(0)
 
+    print("🚀 DÉMARRAGE DU BOT UGC POSTER (mode boucle)...", flush=True)
     while True:
-        now = datetime.now()
-        
-        try:
-            check_posters()
-        except Exception as e:
-            print(f"Erreur inattendue : {e}", flush=True)
-        
-        if now.hour == 0 and last_daily_report_day != now.day:
-            send_daily_report()
-            last_daily_report_day = now.day
-
-        print(f"Pause de 15 minutes...", flush=True)
+        run_once()
+        print("Pause de 15 minutes...", flush=True)
         time.sleep(CHECK_INTERVAL_SECONDS)
